@@ -738,6 +738,7 @@ def build_situation_report(
     countries: str = "",
     asset_types: str = "",
     risk_profile: str = "Moderate",
+    extra_instructions: str = "",
 ) -> str:
     """Build the text situation report from enriched portfolio data."""
     allocation_text = ""
@@ -793,6 +794,12 @@ def build_situation_report(
         else "  Additional cash budget: none (rebalance within existing holdings only)"
     )
 
+    extra_text = (
+        f"\nINVESTOR'S ADDITIONAL INSTRUCTIONS:\n  {extra_instructions.strip()}\n"
+        if extra_instructions and extra_instructions.strip()
+        else ""
+    )
+
     return f"""
 PORTFOLIO SNAPSHOT
 ==================
@@ -811,7 +818,7 @@ SUMMARY:
 
 BUDGET:
 {budget_text}
-""".strip()
+{extra_text}""".strip()
 
 
 # ---------------------------------------------------------------------------
@@ -1100,6 +1107,7 @@ def get_optimizer_recommendation(
     risk_profile: str = "Moderate",
     rec_new_stocks: bool = False,
     preferred_model: str = DEFAULT_MODEL,
+    extra_instructions: str = "",
 ) -> str:
     """
     Build a portfolio situation report and send it to Gemini for analysis.
@@ -1115,6 +1123,7 @@ def get_optimizer_recommendation(
     risk_profile       : "Conservative", "Moderate", or "Aggressive"
     rec_new_stocks     : if True, ask the model to suggest new tickers too
     preferred_model    : Gemini model name to try first
+    extra_instructions : optional free-text instructions from the investor
     """
     if not _GEMINI_API_KEY:
         return (
@@ -1135,6 +1144,7 @@ def get_optimizer_recommendation(
         countries=countries,
         asset_types=asset_types,
         risk_profile=risk_profile,
+        extra_instructions=extra_instructions,
     )
 
     asset_types_clause = (
@@ -1173,9 +1183,16 @@ def get_optimizer_recommendation(
         "but only surface real, material overlaps, not speculative ones. "
         "Use the CURRENT ALLOCATION section to spot concentration in a sector, country or currency. "
     )
+    extra_clause = (
+        "The report ends with the investor's ADDITIONAL INSTRUCTIONS. Follow them closely - they "
+        "take priority over the soft preferences (industries, countries, asset types) - but they "
+        "never override the hard rules below on budget, share counts, allowed tickers or output format. "
+        if extra_instructions and extra_instructions.strip() else ""
+    )
     system_instruction = (
         "You are a financial analyst. "
         f"The investor's risk profile is {risk_profile}. "
+        f"{extra_clause}"
         f"{countries_clause}"
         f"{asset_types_clause}"
         f"{diversification_clause}"

@@ -1074,7 +1074,7 @@ class ModelPage(WizardPage):
     NAME = "model"
 
     def _build(self):
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
         _label(self, "Choose AI Model", font=FONT_HEADING,
@@ -1099,8 +1099,22 @@ class ModelPage(WizardPage):
                font=FONT_SMALL, text_color=COLOR_MUTED).grid(
                row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 20))
 
+        # Optional free-text instructions passed straight to the AI.
+        notes = ctk.CTkFrame(self, fg_color=COLOR_ENTRY, corner_radius=6)
+        notes.grid(row=2, column=0, sticky="nsew", padx=32, pady=(12, 4))
+        notes.grid_columnconfigure(0, weight=1)
+        notes.grid_rowconfigure(2, weight=1)
+        _label(notes, "Additional instructions (optional)", font=FONT_BODY).grid(
+            row=0, column=0, sticky="w", padx=16, pady=(16, 2))
+        _label(notes, "Anything else the AI should consider, e.g. \"Don't sell my Volvo shares\", "
+                      "\"I want to reduce US exposure\" or \"Avoid tobacco and weapons\".",
+               font=FONT_SMALL, text_color=COLOR_MUTED, wraplength=700).grid(
+            row=1, column=0, sticky="w", padx=16, pady=(0, 6))
+        self._notes_txt = ctk.CTkTextbox(notes, font=FONT_BODY, height=110, wrap="word")
+        self._notes_txt.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 16))
+
         footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=2, column=0, sticky="ew", padx=24, pady=14)
+        footer.grid(row=3, column=0, sticky="ew", padx=24, pady=14)
         footer.grid_columnconfigure(1, weight=1)
         _back_btn(footer, self.app).grid(row=0, column=0, sticky="w")
         _btn(footer, "✨  Start Analysis", command=self._start,
@@ -1121,8 +1135,12 @@ class ModelPage(WizardPage):
             self._models_loaded = True
             self._model_menu.configure(values=choices)
 
+    def on_reset(self):
+        self._notes_txt.delete("1.0", "end")
+
     def _start(self):
         self.app.session["model"] = self._model_var.get()
+        self.app.session["extra_instructions"] = self._notes_txt.get("1.0", "end").strip()
         self.app.goto("result")
 
 
@@ -1253,6 +1271,7 @@ class ResultPage(WizardPage):
         budget       = s.get("budget", 0.0)
         rec_new      = s.get("rec_new_stocks", False)
         model        = s.get("model", fe.DEFAULT_MODEL)
+        extra        = s.get("extra_instructions", "")
 
         self.after(0, lambda: self._status_lbl.configure(text="Fetching live prices…"))
         try:
@@ -1273,6 +1292,7 @@ class ResultPage(WizardPage):
             countries=countries,
             asset_types=asset_types,
             risk_profile=risk_profile,
+            extra_instructions=extra,
         )
 
         self.after(0, lambda: self._status_lbl.configure(text="Asking AI…"))
@@ -1286,6 +1306,7 @@ class ResultPage(WizardPage):
             base_currency=base_cur,
             rec_new_stocks=rec_new,
             preferred_model=model,
+            extra_instructions=extra,
         )
         self.after(0, lambda: self._show_result(result))
 
