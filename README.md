@@ -8,16 +8,23 @@ A desktop application that walks you through a guided wizard to analyse your sto
 
 AI Portfolio Optimizer is a streamlined, session-based tool for retail investors who want a second opinion on their portfolio. You feed it your holdings - either by uploading a screenshot or entering them manually - set your preferences, and receive a structured recommendation from a large language model grounded in live market data.
 
-Every session starts from scratch. There is no account, no login, and no cloud sync. Your portfolio data never leaves your machine except for the anonymised prompt sent to the Gemini API.
+Every session starts from scratch. There is no account, no login, and no cloud sync.
+
+> **Privacy:** what you send to Google is **not anonymised**. To produce a recommendation, the app sends Google's Gemini API your full holdings (tickers, quantities, purchase prices, values) and your preferences. If you use the screenshot scan, the image itself is uploaded too. Ticker lookups go to Yahoo Finance via yfinance. Nothing else leaves your machine. See [Google's Gemini API terms](https://ai.google.dev/gemini-api/terms) for how they handle that data.
+
+> **Disclaimer:** this is not financial advice. AI output can be wrong, so always check tickers, prices and quantities before you trade.
 
 ### What it does
 
-- Scans a portfolio screenshot using Gemini's vision capability and automatically extracts your positions, including the correct exchange-suffixed tickers (e.g. `LUG.ST` for Swedish stocks)
-- Fetches live prices and FX rates via yfinance to give the AI accurate, up-to-date values
-- Converts all positions to a single base currency for a consolidated P&L view
-- Generates a structured recommendation in the format **SELL → BUY → HOLD**, each with a one-line rationale
-- Optionally suggests new stocks or ETFs to add, filtered by your target industries and countries
-- Saves the AI output to a dated text file in `reports/`
+- Scans a portfolio screenshot using Gemini's vision capability and automatically extracts your positions, including the correct exchange-suffixed tickers (e.g. `LUG.ST` for Swedish stocks). Values it can't read are highlighted for you to fill in
+- Loads and saves position lists as CSV, so you don't have to rescan every session
+- Fetches live prices, FX rates and basic fundamentals (sector, country, P/E, dividend yield, 52-week range) via yfinance, in parallel
+- Converts each price from the currency the stock is **quoted** in (handling pence, `GBp`, and cents, `ZAc`) and each cost basis from the currency you **paid** in, giving a consolidated P&L view in one base currency
+- Shows a portfolio snapshot (holdings plus allocation by sector, country and currency) while the AI is working
+- Generates a structured recommendation in the format **SELL → BUY → HOLD**, each with a one-line rationale. The AI decides *what* to do; the app calculates all prices, share limits and the cash-flow summary, so the numbers always add up
+- Shows how your sector and country allocation would change after the suggested trades
+- Optionally suggests new stocks or ETFs to add, filtered by your target industries and countries, priced live where possible
+- Saves the snapshot, recommendation and follow-up chat to a dated text file in `reports/`
 
 ---
 
@@ -36,6 +43,7 @@ yfinance>=0.2.40
 python-dotenv>=1.0.0
 Pillow>=10.0.0
 requests>=2.31.0
+pydantic>=2.0
 ```
 
 ### API key
@@ -100,8 +108,8 @@ The app is a linear wizard. Each step has a **← Back** button so you can revis
 |------|------|-------------|
 | 0 | **API Key Setup** | First-run only - paste your Gemini key and click *Test & Save Key* |
 | 1 | **Title** | Click *Optimize Portfolio* to begin |
-| 2 | **Source** | Choose *Upload Image* (screenshot scan) or *Start from Scratch* (manual entry) |
-| 3 | **Positions** | Review, edit, add, or delete the extracted/entered positions |
+| 2 | **Source** | Choose *Upload Image* (screenshot scan), *Load Positions File (CSV)*, or *Start from Scratch* (manual entry) |
+| 3 | **Positions** | Review, edit, add, or delete the extracted/entered positions. Yellow fields could not be read and need checking. *Export CSV* saves the list for next time |
 | 4 | **Suggest New Assets?** | Tick if you want the AI to recommend new assets (only shown when you have existing positions) |
 | 5 | **Investment Preferences** | Enter target industries, target countries, and preferred asset types (all optional, all saveable as defaults) |
 | 6 | **Risk Profile** | Choose Conservative, Moderate, or Aggressive |
@@ -113,9 +121,21 @@ The app is a linear wizard. Each step has a **← Back** button so you can revis
 
 | Button | What it does |
 |--------|-------------|
-| **💾 Save** | Saves the full AI output to `reports/YYYY-MM-DD.txt` (auto-increments if the file exists) |
+| **💾 Save** | Saves the portfolio snapshot, the recommendation and the follow-up chat to `reports/YYYY-MM-DD.txt` in the project folder (auto-increments if the file exists) |
 | **🔄 Rethink** | Re-runs the same prompt for a fresh response |
 | **↺ Restart** | Clears the session and returns to the title screen |
+
+---
+
+## Positions CSV format
+
+```csv
+ticker,quantity,avg_buy_price,original_currency
+AAPL,5,150.25,USD
+ERIC-B.ST,100,90,SEK
+```
+
+Header names are case-insensitive. `currency`, `qty` and `avg_price` also work, and semicolon-separated files with decimal commas (as Excel exports them in many European locales) are read correctly. Use `GBX` as the currency if your purchase price is in pence.
 
 ---
 
@@ -154,9 +174,10 @@ The scanner works best with clean, high-contrast screenshots from a brokerage ap
 The app is split into two modules:
 
 - **`main.py`** - all UI logic, the wizard page stack, and session state management
-- **`finance_engine.py`** - all external calls: yfinance market data, FX rates, Gemini AI (vision and text)
+- **`finance_engine.py`** - all external calls (yfinance market data, FX rates, Gemini AI for vision and text) plus the pure calculation functions
+- **`portfolio_io.py`** - CSV load/save of position lists
 
-There is no database. Everything is held in a `session` dict on the `App` instance and discarded when the app closes or the user clicks Restart. The only file written during normal use is `data/defaults.json` (saved industries/countries preferences) and the optional `reports/` output.
+There is no database. Everything is held in a `session` dict on the `App` instance and discarded when the app closes or the user clicks Restart. The only files written during normal use are `data/defaults.json` (saved industries/countries preferences), the optional `reports/` output, and any CSV file you export yourself.
 
 ### Navigation model
 
@@ -164,14 +185,18 @@ All wizard pages are instantiated once at startup and stacked in the same grid c
 
 ### AI recommendation pipeline
 
-1. `enrich_portfolio()` fetches live closing prices and FX rates from yfinance and converts all values to the chosen base currency
-2. A structured situation report is assembled (holdings, P&L, budget, risk profile, preferences)
-3. The report is sent to Gemini with a strict system instruction that enforces the SELL / BUY / HOLD format
-4. The model tries `preferred_model` first, then falls back through a priority list if a 429 or 404 is returned
+1. `enrich_portfolio()` fetches live prices, quote currencies, fundamentals and FX rates from yfinance (in parallel) and converts all values to the chosen base currency
+2. A structured situation report is assembled (holdings, fundamentals, allocation, P&L, budget, risk profile, preferences)
+3. The report is sent to Gemini, which must return **JSON** (a list of SELL/BUY actions with share counts and reasons, plus a rationale)
+4. `build_plan()` validates that JSON against real data: SELLs are capped at the shares you hold, a ticker is never sold and bought in the same plan, new tickers are only allowed when requested and are priced live, and BUYs are trimmed if they would overspend. Every change is listed under *Adjustments made by the app*
+5. `render_plan()` writes the familiar SELL → BUY → HOLD + CASH FLOW SUMMARY text, followed by a before/after allocation table
+6. The model tries `preferred_model` first, then falls back through `MODELS` on rate limits (429), missing models (404), server errors / overload (500/503) or unparseable output
+
+Note: cost basis is converted at **today's** FX rate (historical FX at purchase time isn't available), so P/L excludes past currency moves.
 
 ### Persistent state
 
-The only data persisted between sessions is `data/defaults.json`, which stores the user's saved Target Industries, Target Countries, and Asset Types strings. Nothing else is written to disk unless the user explicitly clicks Save on the results page.
+The only data persisted between sessions is `data/defaults.json`, which stores the user's saved Target Industries, Target Countries, and Asset Types strings. Nothing else is written to disk unless the user explicitly clicks Save on the results page or Export CSV on the positions page.
 
 ---
 
@@ -181,8 +206,10 @@ The only data persisted between sessions is `data/defaults.json`, which stores t
 AI Portfolio Optimizer/
 │
 ├── main.py                  # GUI - wizard pages and navigation
-├── finance_engine.py        # Market data (yfinance) and Gemini AI calls
+├── finance_engine.py        # Market data (yfinance), Gemini AI calls, plan validation
+├── portfolio_io.py          # CSV load/save of positions
 ├── requirements.txt         # Python package dependencies
+├── tests/                   # Offline unit tests (python -m unittest discover -s tests)
 ├── .env.example             # Template for the API key
 ├── .env                     # Your API key (not committed to git)
 │
@@ -216,11 +243,25 @@ AI Portfolio Optimizer/
 |----------|------|
 | `set_api_key()` | Updates the in-process API key after the user saves a new one via the wizard |
 | `validate_api_key()` | Tests a key against the Gemini API before saving it |
-| `enrich_portfolio()` | Adds live prices, FX-converted values, and P&L to position dicts |
+| `enrich_portfolio()` | Adds live prices, FX-converted values, fundamentals and P&L to position dicts |
+| `compute_position()` | Pure per-position maths (quote vs. paid currency, minor units, P&L) |
+| `normalize_currency()` | Converts minor-unit quotes (`GBp`, `ZAc`, `ILA`) to their major currency |
 | `get_fx_rate()` | Fetches FX rate via yfinance with inverse fallback and in-process cache |
-| `scan_portfolio_image()` | Sends a PIL image to Gemini vision; parses JSON positions from the response |
-| `get_optimizer_recommendation()` | Builds situation report and calls Gemini text generation with fallback model list |
-| `list_available_models()` | Returns models available on the configured API key |
+| `scan_portfolio_image()` | Sends a PIL image to Gemini vision in JSON mode; returns positions |
+| `build_portfolio_snapshot()` | Holdings + allocation summary shown on the result page |
+| `get_optimizer_recommendation()` | Builds the situation report, gets structured actions from Gemini, validates and renders them |
+| `build_plan()` / `render_plan()` | Validate the AI's actions against real prices and budget; produce the SELL → BUY → HOLD text |
+| `list_model_choices()` | Model picker list: the known-good `MODELS` plus any other text models on your key |
+
+---
+
+## Running the tests
+
+The tests cover the number-crunching (currency handling, P&L, plan validation, CSV) and need no network or API key:
+
+```bash
+python -m unittest discover -s tests
+```
 
 ---
 
@@ -228,7 +269,7 @@ AI Portfolio Optimizer/
 
 **Developer**: Mattias Milger  
 **Email**: mattias.r.milger@gmail.com  
-**GitHub**: [MattiasMilger](https://github.com/MattiasMilger/Vasenvaktaren)
+**GitHub**: [MattiasMilger](https://github.com/MattiasMilger/AI-Portfolio-Optimizer)
 
 ## More Projects
 

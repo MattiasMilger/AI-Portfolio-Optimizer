@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 import finance_engine as fe
+import portfolio_io as pio
 
 # ---------------------------------------------------------------------------
 # App-wide appearance
@@ -502,6 +503,9 @@ class SourcePage(WizardPage):
         _btn(btn_frame, "📷  Upload Portfolio Image",
              command=self._upload, width=240).pack(pady=10)
 
+        _btn(btn_frame, "📂  Load Positions File (CSV)",
+             command=self._load_file, width=240).pack(pady=10)
+
         _btn(btn_frame, "✏  Start from Scratch",
              command=self._scratch, width=240).pack(pady=10)
 
@@ -509,6 +513,27 @@ class SourcePage(WizardPage):
 
     def _scratch(self):
         self.app.session["positions"] = []
+        self.app.goto("positions")
+
+    def _load_file(self):
+        path = filedialog.askopenfilename(
+            title="Load positions",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            positions = pio.load_positions_csv(path)
+        except Exception as exc:
+            messagebox.showerror("Load failed", f"Could not read the file:\n{exc}")
+            return
+        if not positions:
+            messagebox.showwarning(
+                "Load positions",
+                "No positions found. The file needs a header row with at least a "
+                "'ticker' column (plus quantity, avg_buy_price, original_currency).")
+            return
+        self.app.session["positions"] = positions
         self.app.goto("positions")
 
     def _upload(self):
@@ -521,7 +546,7 @@ class SourcePage(WizardPage):
         dlg = _ProgressDialog(self.app, "Scanning image…")
 
         def do_scan():
-            model = self.app.session.get("model", "gemini-2.5-flash")
+            model = self.app.session.get("model", fe.DEFAULT_MODEL)
             positions, raw = fe.scan_portfolio_image(path, model_name=model)
             self.after(0, lambda: self._scan_done(dlg, positions, raw))
 
@@ -534,18 +559,28 @@ class SourcePage(WizardPage):
                                    f"No positions could be extracted.\n\n{raw[:400]}")
             self.app.session["positions"] = []
         else:
+            # Unreadable numbers are kept as None (not 0) so the positions
+            # page can highlight them for the user to fill in.
             clean = []
             for p in positions:
-                try:
-                    clean.append({
-                        "ticker":            str(p.get("ticker") or "").upper().strip(),
-                        "quantity":          float(p.get("quantity") or 0),
-                        "avg_buy_price":     float(p.get("avg_buy_price") or 0),
-                        "original_currency": str(p.get("original_currency") or "USD").upper().strip(),
-                    })
-                except (TypeError, ValueError):
-                    pass
+                currency = str(p.get("original_currency") or "").upper().strip()
+                clean.append({
+                    "ticker":            str(p.get("ticker") or "").upper().strip(),
+                    "quantity":          pio.to_number(p.get("quantity")),
+                    "avg_buy_price":     pio.to_number(p.get("avg_buy_price")),
+                    "original_currency": currency or "USD",
+                    "_currency_guessed": not currency,
+                })
             self.app.session["positions"] = [p for p in clean if p["ticker"]]
+            flagged = [
+                p["ticker"] for p in self.app.session["positions"]
+                if p["quantity"] is None or p["avg_buy_price"] is None or p["_currency_guessed"]
+            ]
+            if flagged:
+                messagebox.showinfo(
+                    "Please review",
+                    "Some values could not be read from the image and are highlighted "
+                    "in yellow - please check them:\n\n" + ", ".join(flagged))
         self.app.goto("positions")
 
 
@@ -566,6 +601,8 @@ class PositionsPage(WizardPage):
         hdr.grid_columnconfigure(1, weight=1)
         _label(hdr, "Review Positions", font=FONT_HEADING,
                text_color=COLOR_BRAND).grid(row=0, column=0, sticky="w")
+        _btn(hdr, "💾 Export CSV", command=self._export_csv, width=130).grid(
+            row=0, column=1, sticky="e", padx=(0, 8))
         _btn(hdr, "+ Add Position", command=self._add_row, width=140).grid(
             row=0, column=2, sticky="e")
 
@@ -614,7 +651,33 @@ class PositionsPage(WizardPage):
         for i, r in enumerate(self._rows):
             r.regrid(i + 1)
 
+    def _export_csv(self):
+        positions = [p for p in (r.get_data() for r in self._rows) if p]
+        if not positions:
+            messagebox.showinfo("Export CSV", "There are no complete positions to export.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save positions", defaultextension=".csv",
+            initialfile="positions.csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            pio.save_positions_csv(path, positions)
+            messagebox.showinfo("Export CSV", f"Saved {len(positions)} position(s) to:\n{path}")
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc))
+
     def _continue(self):
+        incomplete = [r.ticker_text() for r in self._rows
+                      if r.ticker_text() and r.get_data() is None]
+        if incomplete and not messagebox.askyesno(
+            "Incomplete positions",
+            "These rows have a missing or invalid quantity / price and will be "
+            f"skipped:\n\n{', '.join(incomplete)}\n\nContinue anyway?",
+        ):
+            return
         positions = [r.get_data() for r in self._rows]
         positions = [p for p in positions if p]
         self.app.session["positions"] = positions
@@ -623,6 +686,17 @@ class PositionsPage(WizardPage):
         else:
             self.app.session["rec_new_stocks"] = False
             self.app.goto("industries")
+
+
+def _num_text(value) -> str:
+    """Show a number without a trailing '.0' and without losing precision."""
+    if value is None:
+        return ""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return str(int(f)) if f.is_integer() else repr(f)
 
 
 class _PositionRow:
@@ -641,10 +715,21 @@ class _PositionRow:
                                      hover_color=COLOR_DANGER_HOVER,
                                      command=lambda: on_delete(self))
         if data:
+            qty, price = data.get("quantity"), data.get("avg_buy_price")
             self._ticker.insert(0, data.get("ticker", ""))
-            self._qty.insert   (0, str(data.get("quantity", "")))
-            self._price.insert (0, str(data.get("avg_buy_price", "")))
-            self._curr.insert  (0, data.get("original_currency", "USD"))
+            self._qty.insert   (0, _num_text(qty))
+            self._price.insert (0, _num_text(price))
+            self._curr.insert  (0, data.get("original_currency") or "USD")
+            # Highlight values the scanner/loader could not read.
+            if qty is None:
+                self._qty.configure(border_color=COLOR_WARN)
+            if price is None:
+                self._price.configure(border_color=COLOR_WARN)
+            if data.get("_currency_guessed"):
+                self._curr.configure(border_color=COLOR_WARN)
+            for entry in (self._qty, self._price, self._curr):
+                entry.bind("<KeyRelease>",
+                           lambda _e, w=entry: w.configure(border_color=COLOR_BORDER))
 
         self._grid(grid_row)
 
@@ -660,14 +745,16 @@ class _PositionRow:
         self._row = row
         self._grid(row)
 
+    def ticker_text(self) -> str:
+        return self._ticker.get().strip().upper()
+
     def get_data(self) -> dict | None:
-        ticker = self._ticker.get().strip().upper()
+        ticker = self.ticker_text()
         if not ticker:
             return None
-        try:
-            qty   = float(self._qty.get().strip())
-            price = float(self._price.get().strip())
-        except ValueError:
+        qty   = pio.to_number(self._qty.get())
+        price = pio.to_number(self._price.get())
+        if qty is None or price is None:
             return None
         curr = self._curr.get().strip().upper() or "USD"
         return {"ticker": ticker, "quantity": qty,
@@ -1001,13 +1088,14 @@ class ModelPage(WizardPage):
         _label(inner, "Gemini model:", font=FONT_BODY).grid(
             row=0, column=0, sticky="w", padx=16, pady=(20, 8))
 
-        self._model_var = ctk.StringVar(value="gemini-2.5-flash")
-        ctk.CTkOptionMenu(inner, values=fe.AVAILABLE_MODELS,
-                          variable=self._model_var,
-                          width=220, font=FONT_BODY).grid(
-            row=0, column=1, sticky="w", padx=8, pady=(20, 8))
+        self._model_var = ctk.StringVar(value=fe.DEFAULT_MODEL)
+        self._model_menu = ctk.CTkOptionMenu(inner, values=fe.MODELS,
+                                             variable=self._model_var,
+                                             width=220, font=FONT_BODY)
+        self._model_menu.grid(row=0, column=1, sticky="w", padx=8, pady=(20, 8))
+        self._models_loaded = False
 
-        _label(inner, "gemini-2.5-flash is the recommended default - fast and capable.",
+        _label(inner, f"{fe.DEFAULT_MODEL} is the recommended default - fast and capable.",
                font=FONT_SMALL, text_color=COLOR_MUTED).grid(
                row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 20))
 
@@ -1020,7 +1108,18 @@ class ModelPage(WizardPage):
              row=0, column=2, sticky="e")
 
     def on_show(self):
-        self._model_var.set(self.app.session.get("model", "gemini-2.5-flash"))
+        self._model_var.set(self.app.session.get("model", fe.DEFAULT_MODEL))
+        if not self._models_loaded:
+            # Add any other models available on this API key (in the background).
+            def _load():
+                choices = fe.list_model_choices()
+                self.after(0, lambda: self._set_model_choices(choices))
+            threading.Thread(target=_load, daemon=True).start()
+
+    def _set_model_choices(self, choices: list[str]):
+        if choices:
+            self._models_loaded = True
+            self._model_menu.configure(values=choices)
 
     def _start(self):
         self.app.session["model"] = self._model_var.get()
@@ -1031,11 +1130,16 @@ class ModelPage(WizardPage):
 # Page 9 - Results
 # ---------------------------------------------------------------------------
 
+DISCLAIMER = "Not financial advice. AI output can be wrong - verify prices and tickers before trading."
+
+_REPORTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports")
+
+
 class ResultPage(WizardPage):
     NAME = "result"
 
     def _build(self):
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
         # --- Header ---
@@ -1047,12 +1151,33 @@ class ResultPage(WizardPage):
         self._status_lbl = _label(hdr, "", font=FONT_SMALL, text_color=COLOR_MUTED)
         self._status_lbl.grid(row=0, column=1, sticky="e", padx=8)
 
+        # --- Pinned trades panel: the exact SELL / BUY actions, always visible ---
+        self._trades_panel = ctk.CTkFrame(self, fg_color=COLOR_ENTRY, corner_radius=6,
+                                          border_width=1, border_color=COLOR_BRAND)
+        self._trades_panel.grid(row=1, column=0, sticky="ew", padx=24, pady=4)
+        self._trades_panel.grid_columnconfigure(0, weight=1)
+        _label(self._trades_panel, "Recommended trades", font=FONT_BTN,
+               text_color=COLOR_BRAND).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 0))
+        self._trades_box = ctk.CTkTextbox(
+            self._trades_panel, font=FONT_MONO, wrap="word", height=60,
+            fg_color=COLOR_ENTRY, border_width=0, activate_scrollbars=True,
+        )
+        self._trades_box.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 6))
+        tb = self._trades_box._textbox
+        tb.tag_configure("sell", foreground="#ff7675", font=("Consolas", 12, "bold"))
+        tb.tag_configure("buy",  foreground=COLOR_BRAND, font=("Consolas", 12, "bold"))
+        tb.tag_configure("hold", foreground=COLOR_MUTED, font=("Consolas", 12, "bold"))
+        tb.tag_configure("txt",  foreground=COLOR_TEXT)
+        tb.tag_configure("muted", foreground=COLOR_MUTED)
+        self._trades_box.configure(state="disabled")
+        self._trades_panel.grid_remove()
+
         # --- Unified conversation box (recommendation + chat in one scrollable view) ---
         self._conversation_box = ctk.CTkTextbox(
             self, font=FONT_BODY, wrap="word",
             fg_color=COLOR_ENTRY, corner_radius=6,
         )
-        self._conversation_box.grid(row=1, column=0, sticky="nsew", padx=24, pady=4)
+        self._conversation_box.grid(row=2, column=0, sticky="nsew", padx=24, pady=4)
         self._conversation_box.configure(state="disabled")
         self._conversation_box._textbox.tag_configure("rec_txt",  foreground=COLOR_TEXT, font=FONT_MONO)
         self._conversation_box._textbox.tag_configure("user_lbl", foreground="#82b1ff", font=("Arial", 12, "bold"))
@@ -1062,7 +1187,7 @@ class ResultPage(WizardPage):
 
         # --- Chat input ---
         chat_input = ctk.CTkFrame(self, fg_color="transparent")
-        chat_input.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 4))
+        chat_input.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 4))
         chat_input.grid_columnconfigure(0, weight=1)
 
         self._chat_entry = ctk.CTkEntry(
@@ -1080,7 +1205,7 @@ class ResultPage(WizardPage):
 
         # --- Footer ---
         footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=3, column=0, sticky="ew", padx=24, pady=14)
+        footer.grid(row=4, column=0, sticky="ew", padx=24, pady=14)
 
         self._save_btn = _btn(footer, "💾  Save", command=self._save,
                                width=110, state="disabled")
@@ -1093,7 +1218,11 @@ class ResultPage(WizardPage):
         _btn(footer, "↺  Restart", command=self.app.restart,
              width=110, fg_color=COLOR_DANGER, hover_color=COLOR_DANGER_HOVER).pack(side="right")
 
+        _label(footer, DISCLAIMER, font=FONT_SMALL, text_color=COLOR_MUTED,
+               anchor="center", wraplength=380).pack(side="left", expand=True, fill="x", padx=8)
+
         # Internal chat state
+        self._snapshot: str = ""
         self._situation_report: str = ""
         self._initial_recommendation: str = ""
         self._chat_history: list[dict] = []
@@ -1123,7 +1252,7 @@ class ResultPage(WizardPage):
         risk_profile = s.get("risk_profile", "Moderate")
         budget       = s.get("budget", 0.0)
         rec_new      = s.get("rec_new_stocks", False)
-        model        = s.get("model", "gemini-2.5-flash")
+        model        = s.get("model", fe.DEFAULT_MODEL)
 
         self.after(0, lambda: self._status_lbl.configure(text="Fetching live prices…"))
         try:
@@ -1131,6 +1260,10 @@ class ResultPage(WizardPage):
         except Exception as exc:
             self.after(0, lambda: self._show_error(f"Price fetch error: {exc}"))
             return
+
+        # Show the holdings / allocation summary while the AI is thinking.
+        snapshot = fe.build_portfolio_snapshot(enriched, base_cur)
+        self.after(0, lambda: self._show_snapshot(snapshot))
 
         self._situation_report = fe.build_situation_report(
             enriched_portfolio=enriched,
@@ -1163,13 +1296,58 @@ class ResultPage(WizardPage):
         self._rethink_btn.configure(state="normal")
         self._chat_entry.configure(state="normal")
         self._send_btn.configure(state="normal")
-        # Write the recommendation directly into the conversation box
+        self._show_trades(text)
+        # Recommendation first, portfolio details underneath, then the chat.
         self._conversation_box.configure(state="normal")
         self._conversation_box.delete("1.0", "end")
         self._conversation_box._textbox.insert("end", "AI\n", "ai_lbl")
         self._conversation_box._textbox.insert("end", text + "\n", "rec_txt")
+        if self._snapshot:
+            self._conversation_box._textbox.insert("end", "\n" + self._snapshot + "\n", "rec_txt")
         self._conversation_box.configure(state="disabled")
         self._append_chat_msg("ai", "Analysis complete. Ask me anything about the recommendations above.")
+        # Start at the top so the recommendation is what you see first.
+        self._conversation_box._textbox.see("1.0")
+
+    def _show_trades(self, text: str):
+        """Fill the pinned trades panel (hidden if the text isn't a recommendation)."""
+        trades = fe.extract_trades(text)
+        if not trades:
+            self._hide_trades()
+            return
+        box = self._trades_box
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        tb = box._textbox
+        lines = 0
+        for t in trades["sells"]:
+            tb.insert("end", "SELL  ", "sell"); tb.insert("end", t + "\n", "txt"); lines += 1
+        for t in trades["buys"]:
+            tb.insert("end", "BUY   ", "buy"); tb.insert("end", t + "\n", "txt"); lines += 1
+        if not trades["sells"] and not trades["buys"]:
+            tb.insert("end", "No trades - keep everything as it is.\n", "txt"); lines += 1
+        if trades["holds"]:
+            tb.insert("end", "HOLD  ", "hold")
+            tb.insert("end", ", ".join(trades["holds"]) + "\n", "muted"); lines += 1
+        if trades["net"]:
+            tb.insert("end", f"Cash left over: {trades['net']}", "muted"); lines += 1
+        box.configure(state="disabled")
+        # Fit the content (long lines wrap, so allow some slack); scroll beyond 9 lines.
+        box.configure(height=min(max(lines, 1), 9) * 20 + 12)
+        self._trades_panel.grid()
+
+    def _hide_trades(self):
+        self._trades_panel.grid_remove()
+        self._trades_box.configure(state="normal")
+        self._trades_box.delete("1.0", "end")
+        self._trades_box.configure(state="disabled")
+
+    def _show_snapshot(self, snapshot: str):
+        self._snapshot = snapshot
+        self._conversation_box.configure(state="normal")
+        self._conversation_box.delete("1.0", "end")
+        self._conversation_box._textbox.insert("end", snapshot + "\n", "rec_txt")
+        self._conversation_box.configure(state="disabled")
 
     def _show_error(self, msg: str):
         self._conversation_box.configure(state="normal")
@@ -1192,6 +1370,8 @@ class ResultPage(WizardPage):
         self._chat_history = []
         self._initial_recommendation = ""
         self._situation_report = ""
+        self._snapshot = ""
+        self._hide_trades()
         self._clear_conversation()
         self._chat_entry.configure(state="disabled")
         self._send_btn.configure(state="disabled")
@@ -1214,7 +1394,7 @@ class ResultPage(WizardPage):
         msg = self._chat_entry.get().strip()
         if not msg or not self._situation_report:
             return
-        model = self.app.session.get("model", "gemini-2.5-flash")
+        model = self.app.session.get("model", fe.DEFAULT_MODEL)
         self._chat_entry.delete(0, "end")
         self._chat_entry.configure(state="disabled")
         self._send_btn.configure(state="disabled")
@@ -1244,15 +1424,27 @@ class ResultPage(WizardPage):
     # ------------------------------------------------------------------
 
     def _save(self):
-        text = self._initial_recommendation.strip()
-        if not text:
+        rec = self._initial_recommendation.strip()
+        if not rec:
             return
-        os.makedirs("reports", exist_ok=True)
+        parts = [rec]
+        if self._snapshot:
+            parts.append(self._snapshot)
+        if self._chat_history:
+            chat = ["FOLLOW-UP CHAT", "--------------"]
+            for msg in self._chat_history:
+                who = "You" if msg["role"] == "user" else "AI"
+                chat.append(f"{who}: {msg['text'].strip()}\n")
+            parts.append("\n".join(chat).rstrip())
+        parts.append(DISCLAIMER)
+        text = "\n\n".join(parts) + "\n"
+
+        os.makedirs(_REPORTS_DIR, exist_ok=True)
         date_str = datetime.now().strftime("%Y-%m-%d")
-        path = os.path.join("reports", f"{date_str}.txt")
+        path = os.path.join(_REPORTS_DIR, f"{date_str}.txt")
         n = 1
         while os.path.exists(path):
-            path = os.path.join("reports", f"{date_str} ({n}).txt")
+            path = os.path.join(_REPORTS_DIR, f"{date_str} ({n}).txt")
             n += 1
         try:
             with open(path, "w", encoding="utf-8") as f:
